@@ -207,6 +207,10 @@ inline void precise_freqs(const std::array<u32, M>& raw, u32 L,
     std::array<u64, M + 1> cs{0};
     for (int i = 0; i < M; ++i) cs[i + 1] = cs[i] + raw[i];
     const u64 N = cs[M];
+    if (N == 0 || L == 0) {
+        f.fill(0);
+        return;
+    }
     f = raw;
     int exceed = 0;
     for (int i = 0; i < M; ++i) {
@@ -252,6 +256,7 @@ inline void pow2_freqs(const std::array<u32, M>& raw, u32 L, int logL,
             syms.push_back(i);
         }
     }
+    if (counts.empty()) return;
     if (counts.size() == 1) {
         // Единственный символ должен занимать весь диапазон L.
         f[syms[0]] = L;
@@ -371,7 +376,8 @@ inline bool pair_change_sum(std::array<u32, M>& f,
             const int j = idx[jj];
             const long long T = (long long)f[i] + (long long)f[j] + delta;
             if (T < 2 || T > 2LL * 65536) continue;
-            const double target = double(T) * raw[i] / double(raw[i] + raw[j]);
+            const double target = double(T) * raw[i] /
+                                  (double(raw[i]) + double(raw[j]));
             int k = ss.idx_le(static_cast<u32>(std::min(target, 65536.0)));
             if (k < 0) k = 0;
             for (int d = -16; d <= 16; ++d) {
@@ -480,14 +486,17 @@ inline bool waterfill_freqs(const std::array<u32, M>& raw, u32 L,
 // ---------------------------------------------------------------------------
 inline void quantize(const std::array<u32, M>& raw, u32 L, Mode mode,
                      std::array<u32, M>& f) {
+    f.fill(0);
+    // Пустой вход или нулевой масштаб: возвращаем нулевые частоты.
+    if (L == 0 || (L & (L - 1)) != 0) return;
     const int logL = cnt::int_log(L);
-    assert((1u << logL) == L);
 
     std::vector<int> syms;
     syms.reserve(M);
     for (int i = 0; i < M; ++i) {
         if (raw[i] > 0) syms.push_back(i);
     }
+    if (syms.empty()) return;
 
     switch (mode) {
         case Mode::Precise:
@@ -508,6 +517,11 @@ inline void quantize(const std::array<u32, M>& raw, u32 L, Mode mode,
             }
             break;
         }
+
+        default:
+            // Неизвестный режим не оставляем без нормализации.
+            precise_freqs(raw, L, f);
+            break;
     }
 
     u64 sum = 0;

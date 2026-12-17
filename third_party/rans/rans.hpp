@@ -29,15 +29,11 @@ using u64 = cnt::u64;
 constexpr u32 Lmax = 65536;   // Doesn't change it!
 constexpr u32 Bflush = 65536; // Doesn't change it!
 
-static void assert_size(u32 in_size) {
-    (void)in_size; // used only by asserts
-    // Проверка на 0
-    assert(in_size > 0 && "Size must be greater than zero");
-    
-    // Проверка на ограничение 2^31 (31-й бит должен быть 0)
-    // 0x80000000U — это и есть 1 << 31
-    assert((in_size & 0x80000000U) == 0 && "Size must be less than 2^31");
-}
+// Максимальный размер заголовка и служебных полей, кроме сжатого тела.
+constexpr u32 HeaderOverhead =
+    static_cast<u32>(sizeof(u32) * 5 + sizeof(u8) * 2 + cnt::M * 3);
+// Максимальный вход, для которого required_bytes() и out_size помещаются в u32.
+constexpr u32 MaxInputSize = (0xFFFFFFFFu - HeaderOverhead) / 2;
 
 struct DecoderInfo {
     // u32, а не u16: частота может быть равна L == 65536 и не влезает в u16.
@@ -58,10 +54,11 @@ class Rans{
                     qnt::Mode mode = qnt::Mode::Precise);
         [[nodiscard]] bool decode(const u8* RESTRICT input, u32 in_size, u8* RESTRICT output, u32 out_size);
         u32 required_bytes(u32 in_size) const {
-            assert_size(in_size);
+            // 0 означает некорректный размер (пустой вход или переполнение u32).
+            if (in_size == 0 || in_size > MaxInputSize) [[unlikely]] return 0;
             // 2 байта (M-1, mode|logL) + 5*u32 (4 состояния + размер) +
             // максимум 3 байта на символ (режим Precise).
-            return in_size*2 + sizeof(u32)*5 + sizeof(u8)*2 + cnt::M*3;
+            return static_cast<u32>(static_cast<u64>(in_size) * 2 + HeaderOverhead);
         }
     private:
         io_u::io_utils io;
@@ -72,13 +69,17 @@ class Rans{
 
 inline void Rans::encode(const u8* RESTRICT input, u32 in_size, u8* RESTRICT output, u32& out_size,
                          qnt::Mode mode) {
-    // В Release assert_size() выключен: пустой вход иначе дал бы Ms == 0
-    // и переполнение при записи Ms - 1. out_size == 0 — сигнал ошибки.
-    if (in_size == 0) [[unlikely]] { out_size = 0; return; }
-    assert_size(in_size);
+    // Пустой/слишком большой вход или неизвестный режим: out_size == 0 —
+    // сигнал ошибки. Пустой вход иначе дал бы Ms == 0 и переполнение при
+    // записи Ms - 1; слишком большой не помещается в out_size/required_bytes.
+    if (in_size == 0 || in_size > MaxInputSize ||
+        static_cast<u32>(mode) > static_cast<u32>(qnt::Mode::Pow235)) [[unlikely]] {
+        out_size = 0;
+        return;
+    }
 
     // 1. Считаем частоты и приводим их к выбранному режиму квантования.
-    std::array<u32, cnt::M> freq;
+    std::array<u32, cnt::M> freq{};
     u32 L;
     if (mode == qnt::Mode::Precise) {
         // Точная нормализация (аналог арифметического кодирования).
@@ -234,10 +235,7 @@ inline void Rans::encode(const u8* RESTRICT input, u32 in_size, u8* RESTRICT out
         case qnt::Mode::Pow23:
         case qnt::Mode::Pow235:  run.template operator()<1>(); break;
         default:
-            assert(false && "unknown quantization mode");
-            // В Release не оставляем out_size неинициализированным:
-            // путь с реципроком точен для любой частоты.
-            run.template operator()<1>();
+            out_size = 0; // недостижимо: mode проверен выше
             break;
     }
 }
@@ -328,7 +326,6 @@ inline bool Rans::decode(const u8* RESTRICT input, u32 in_size, u8* RESTRICT out
     u32 decompressed_size;
     io.read_mem<u32>(decompressed_size, in_ptr);
     in_ptr += sizeof(u32);
-    assert( decompressed_size == out_size );
     if (decompressed_size != out_size) [[unlikely]] return false;
 
     // Начало сжатых данных (сразу после 20-байтного заголовка состояний).

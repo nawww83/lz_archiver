@@ -72,8 +72,7 @@ public:
             N += f[i];
             if (f[i] > 0 && f[i] < min_f) min_f = f[i];
         }
-        assert( min_f != u32(-1) );
-        if (min_f == u32(-1)) return Lmin; // пустая гистограмма (в Release)
+        if (min_f == u32(-1)) return 0; // пустая гистограмма
         // Считаем в u64: N / min_f может не влезть в u32 при N >= 4 ГиБ,
         // и приведение до сравнения с Lmax дало бы усечение.
         const u64 L64 = N / min_f + 1; // Min. L when dynamic range correction is not needed: L > floor( N / minimal f)
@@ -90,6 +89,9 @@ public:
             cs[i + 1] = cs[i] + f[i];
         }
         const u64 N = cs[M];
+        if (N == 0) {
+            return {std::array<u32, M>{}, 0};
+        }
         u32 L = choose_L(f);
         int exceed = 0;
         for (int i = 0; i < M; ++i) {
