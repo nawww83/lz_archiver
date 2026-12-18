@@ -1349,9 +1349,8 @@ namespace lfsr8
         ///   s'[0] = input + K[0]*s[3]
         ///   s'[i] = s[i-1] + K[i]*s[3], i = 1..3
         template <int p>
-        static trans build_trans(const u16x8 &K)
+        static void fill_trans(trans &r, const u16x8 &K)
         {
-            trans r{};
             const u32 up = static_cast<u32>(p);
 
             for (int half = 0; half < 2; ++half)
@@ -1404,6 +1403,13 @@ namespace lfsr8
                             r.Ahi[i][j] = static_cast<u16>(B[j][i]);
                     }
             }
+        }
+
+        template <int p>
+        static trans build_trans(const u16x8 &K)
+        {
+            trans r{};
+            fill_trans<p>(r, K);
             return r;
         }
 
@@ -1623,8 +1629,8 @@ namespace lfsr8
 
         void build(const u16x8 &K1, const u16x8 &K2)
         {
-            m_t1 = build_trans<p1>(K1);
-            m_t2 = build_trans<p2>(K2);
+            fill_trans<p1>(m_t1, K1);
+            fill_trans<p2>(m_t2, K2);
         }
 #endif
     };
