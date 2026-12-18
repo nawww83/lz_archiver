@@ -55,6 +55,7 @@ set(LZA_CORE_SOURCES
     src/archive.cpp
     src/entropy.cpp
     src/fileio.cpp
+    src/lfsr128_wrap.cpp
     src/lz.cpp
     src/redundancy.cpp
     src/simd.cpp
@@ -86,6 +87,13 @@ target_include_directories(lza_core SYSTEM PUBLIC
 if(LZA_X86)
     target_compile_definitions(lza_core PRIVATE LZA_HAVE_AVX2=1)
     lza_enable_avx2_sources(src/simd_avx2.cpp src/redundancy_avx2.cpp)
+    # На x86-64 lfsr.h автоматически включает SSE4.2-путь; AVX2 для него не
+    # обязателен. На остальных архитектурах заголовок использует скалярный
+    # fallback и дополнительных флагов не требует.
+    if(NOT MSVC)
+        set_source_files_properties(src/lfsr128_wrap.cpp PROPERTIES
+            COMPILE_OPTIONS "-msse4.2")
+    endif()
 endif()
 
 lza_enable_warnings(lza_core)

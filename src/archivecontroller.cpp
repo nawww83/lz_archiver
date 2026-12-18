@@ -718,8 +718,14 @@ void ArchiveController::testArchive(const QString& archive)
                 return;
             }
 
-            // Ничего не разобрано: ни заголовка, ни таблицы элементов.
-            const bool fatal = report.verify.archive_bytes == 0;
+            // Фатальная ошибка — это не разобранный архив без структурных
+            // проблем: заголовок не прочитан или проверка прервана.  Ненулевой
+            // archive_bytes тут ни при чём: он выставляется ещё до чтения
+            // заголовка.  Ошибка пробной распаковки после успешной проверки
+            // сюда не относится — для неё ниже есть отдельное сообщение.
+            const bool fatal = !ok && !report.verify.ok &&
+                               report.verify.problems_total == 0 &&
+                               report.verify.problems.empty();
             if (fatal) {
                 failJob(from_utf8(error));
                 return;
@@ -789,10 +795,13 @@ void ArchiveController::repair(const QString& archive)
             }
 
             const QString message =
-                report.repaired_frames == 0
+                !report.rewritten
                     ? QStringLiteral("Повреждений нет, архив не изменён")
-                    : QStringLiteral("Восстановлено кадров: %1")
-                          .arg(static_cast<qulonglong>(report.repaired_frames));
+                    : report.repaired_frames == 0
+                          ? QStringLiteral("Контейнер архива пересобран")
+                          : QStringLiteral("Восстановлено кадров: %1")
+                                .arg(static_cast<qulonglong>(
+                                    report.repaired_frames));
             QMetaObject::invokeMethod(
                 this,
                 [this, report = std::move(report), message]() mutable {

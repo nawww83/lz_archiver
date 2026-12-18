@@ -78,6 +78,9 @@ struct CompressOptions {
 struct ExtractOptions {
     bool overwrite = true;
     bool restore_times = true;
+    // Проверять LFSR-хеш всего архива перед извлечением.  Отключается
+    // самотестом, который уже проверил этот же подготовленный архив.
+    bool verify_archive_hash = true;
     int threads = 0; // 0 -> по числу аппаратных потоков
     ProgressFn progress;
     std::atomic_bool* cancel = nullptr;
@@ -85,8 +88,8 @@ struct ExtractOptions {
 
 struct VerifyOptions {
     // Глубокая проверка декодирует каждый блок и сверяет его XXH64; быстрый
-    // режим ограничивается заголовком, трейлером и размерами, поэтому находит
-    // обрезание и структурные повреждения, не трогая полезную нагрузку.
+    // режим ограничивается заголовком, трейлером, размерами и (для версий с
+    // LFSR-хешем) проверкой хеша всего архива, не декодируя блоки.
     bool deep = true;
     int threads = 0; // 0 -> по числу аппаратных потоков
     ProgressFn progress;
@@ -195,6 +198,7 @@ struct VerifyProblem {
 };
 
 struct VerifyReport {
+    std::uint8_t version = 0;
     Level level = Level::Balanced;
     std::uint32_t block_size = 0;
 
@@ -212,6 +216,10 @@ struct VerifyReport {
 
     bool deep = true;
     bool footer_ok = false;
+    // Для архивов версии 4 и новее: проверялся ли 128-битный LFSR-хеш всего
+    // архива и совпал ли он.  У старых архивов поля остаются false.
+    bool archive_hash_checked = false;
+    bool archive_hash_ok = false;
     bool ok = false;
 
     // Контейнер Рида–Соломона: `redundancy` — уровень, записанный на диске,

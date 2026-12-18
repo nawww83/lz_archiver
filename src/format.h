@@ -7,6 +7,7 @@
 // повреждённый или обрезанный архив можно диагностировать, не угадывая, где
 // начинается следующий блок.
 
+#include <cstddef>
 #include <cstdint>
 #include <string_view>
 
@@ -22,9 +23,14 @@ inline constexpr char kRecoveryMagic[8] = {'L', 'Z', 'A', 'R', 'S', '1', 0};
 
 // Версия 2 добавила solid-элементы: несколько мелких файлов делят один блок LZ.
 // Версия 3 добавила дубликаты: файл, совпадающий с более ранним, хранит
-// ссылку вместо второй копии.  Старые архивы по-прежнему читаются.
-inline constexpr std::uint8_t kFormatVersion = 3;
+// ссылку вместо второй копии.  Версия 4 добавила в конец файлового архива
+// 128-битный хеш LFSR всего архива; старые архивы по-прежнему читаются.
+// Буферный API остаётся на версии 3: его формат хеш не изменился.
+inline constexpr std::uint8_t kArchiveFormatVersion = 4;
+inline constexpr std::uint8_t kBufferFormatVersion = 3;
 inline constexpr std::uint8_t kOldestFormatVersion = 1;
+inline constexpr std::uint8_t kArchiveHashVersion = 4;
+inline constexpr std::size_t kArchiveHashSize = 16;
 
 // Флаги записи о файле (байт 2 заголовка файла).
 inline constexpr std::uint8_t kMemberFlagDirectory = 0x01;

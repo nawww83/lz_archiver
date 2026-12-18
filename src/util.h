@@ -119,12 +119,20 @@ inline void append_varint(std::vector<std::uint8_t>& out, std::uint64_t value)
 inline bool read_varint(const std::uint8_t*& p, const std::uint8_t* end, std::uint64_t& value) noexcept
 {
     value = 0;
-    for (unsigned shift = 0; shift < 64; shift += 7) {
+    for (unsigned byte_index = 0; byte_index < 10; ++byte_index) {
         if (p == end) {
             return false;
         }
         const std::uint8_t byte = *p++;
-        value |= static_cast<std::uint64_t>(byte & 0x7F) << shift;
+        const std::uint64_t payload = byte & 0x7F;
+        // В десятом байте помещается только один бит 64-битного значения:
+        // остальные биты полезной нагрузки означали бы переполнение, которое
+        // нельзя молча отбрасывать (иначе повреждённый поток выглядел бы как
+        // корректный с другим значением).
+        if (byte_index == 9 && payload > 1) {
+            return false;
+        }
+        value |= payload << (byte_index * 7);
         if ((byte & 0x80) == 0) {
             return true;
         }

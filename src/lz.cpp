@@ -7,6 +7,7 @@
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 
 namespace lza::lz {
 namespace {
@@ -32,11 +33,11 @@ struct Match {
     int rep = -1;
 };
 
-inline int match_price(const Match& m) noexcept
+inline std::int64_t match_price(const Match& m) noexcept
 {
     const int dist_bits = m.rep >= 0 ? 2 : bit_width(m.dist);
     const int token_cost = 7 + dist_bits + (m.rep >= 0 ? 2 : 0);
-    return static_cast<int>(m.len) * 8 - token_cost;
+    return static_cast<std::int64_t>(m.len) * 8 - token_cost;
 }
 
 class Parser {
@@ -76,7 +77,7 @@ public:
             std::size_t emit_at = i;
 
             if (p_.lazy != 0 && best.len >= 3) {
-                int best_price = match_price(best);
+                std::int64_t best_price = match_price(best);
                 for (std::uint32_t k = 1; k <= p_.lazy; ++k) {
                     const std::size_t pos = i + k;
                     if (pos + 3 > n_) {
@@ -87,8 +88,9 @@ public:
                     if (candidate.len < 3) {
                         continue;
                     }
-                    const int gain = match_price(candidate) - best_price -
-                                     static_cast<int>(8 * (pos - emit_at));
+                    const std::int64_t gain =
+                        match_price(candidate) - best_price -
+                        static_cast<std::int64_t>(pos - emit_at) * 8;
                     if (gain > 0) {
                         best = candidate;
                         emit_at = pos;
@@ -158,8 +160,9 @@ private:
         Match best_rep; // лучшее из совпадений с повторным расстоянием
 
         const std::size_t max_len = n_ - i;
+        const int rep_limit = std::min<int>(p_.rep_limit, 4);
 
-        for (int r = 0; r < p_.rep_limit; ++r) {
+        for (int r = 0; r < rep_limit; ++r) {
             const std::uint32_t dist = reps_[r];
             if (dist == 0 || dist > i || dist > p_.max_match) {
                 continue;
@@ -382,12 +385,17 @@ void BlockStreams::clear()
 void compress(const std::uint8_t* src, std::size_t size, const Params& params,
               Scratchpad& scratch, BlockStreams& out)
 {
+    if (size > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::length_error("LZ block is larger than 4 GiB");
+    }
     out.clear();
-    if (size == 0 || params.level == Level::Store) {
+    out.ctx_bits = 0;
+    out.literals.resize(1);
+    if (size == 0) {
         return;
     }
 
-    std::uint8_t ctx_bits = params.ctx_bits;
+    std::uint8_t ctx_bits = std::min<std::uint8_t>(params.ctx_bits, 8);
     // Разделение по контекстам окупает заголовки каждого потока только на
     // достаточно больших блоках.
     if (size < (64u << 10)) {
@@ -408,7 +416,7 @@ void compress(const std::uint8_t* src, std::size_t size, const Params& params,
     out.dbytes.reserve(size / 16 + 64);
     out.rep.reserve(size / 32 + 64);
 
-    unsigned hash_bits = params.hash_bits;
+    unsigned hash_bits = std::clamp<unsigned>(params.hash_bits, 1u, 24u);
     while (hash_bits > 11 && (std::size_t{1} << hash_bits) > (size / 2 + 1)) {
         --hash_bits;
     }
@@ -426,18 +434,27 @@ void compress(const std::uint8_t* src, std::size_t size, const Params& params,
 
 bool decompress(const BlockStreams& streams, std::size_t size, std::uint8_t* dst) noexcept
 {
-    if (size == 0) {
-        // У пустых блоков вообще нет потоков токенов; статистика декодера
-        // вроде literal_count не сериализуется, поэтому её проверка
-        // отвергала бы совершенно корректные пустые блоки.
-        return streams.ctrl.empty();
-    }
     if (streams.ctx_bits > 8) {
         return false;
     }
     const std::size_t ctx_count = std::size_t{1} << streams.ctx_bits;
     if (streams.literals.size() != ctx_count) {
         return false;
+    }
+    if (size == 0) {
+        // У пустого блока не может быть ни одного токена или литерала:
+        // проверяем это так же строго, как исчерпание потоков ниже.
+        if (!streams.ctrl.empty() || !streams.len.empty() ||
+            !streams.dslot.empty() || !streams.dbytes.empty() ||
+            !streams.rep.empty()) {
+            return false;
+        }
+        for (const auto& literal : streams.literals) {
+            if (!literal.empty()) {
+                return false;
+            }
+        }
+        return true;
     }
 
     Reader ctrl{streams.ctrl.data(), streams.ctrl.data() + streams.ctrl.size(), true};
@@ -500,7 +517,8 @@ bool decompress(const BlockStreams& streams, std::size_t size, std::uint8_t* dst
                     return false;
                 }
                 if (extra > size - pos - len_value ||
-                    extra > std::numeric_limits<std::uint32_t>::max()) {
+                    extra > std::numeric_limits<std::uint32_t>::max() -
+                                len_value) {
                     return false;
                 }
                 len_value += static_cast<std::uint32_t>(extra);

@@ -698,7 +698,12 @@ bool recover_file(const std::filesystem::path& encoded,
         // поэтому открытый текст кадра — конкатенация областей нагрузки, а не
         // первые байты закодированного буфера.
         const std::uint64_t batch_plain = static_cast<std::uint64_t>(spec.k) * 32;
-        plain_buffer.resize(static_cast<std::size_t>(frame_batches * batch_plain));
+        const std::uint64_t frame_plain = frame_batches * batch_plain;
+        if (frame_plain < kFrameHeaderBytes) {
+            return fail("recovery frame " + std::to_string(frame) +
+                        " is too short to hold its header");
+        }
+        plain_buffer.resize(static_cast<std::size_t>(frame_plain));
         for (std::uint64_t b = 0; b < frame_batches; ++b) {
             std::memcpy(plain_buffer.data() + static_cast<std::size_t>(b * batch_plain),
                         batches + static_cast<std::size_t>(b * batch_coded),
@@ -707,7 +712,11 @@ bool recover_file(const std::filesystem::path& encoded,
 
         const std::uint64_t chunk_size = load_u64(plain_buffer.data());
         const std::uint64_t chunk_hash = load_u64(plain_buffer.data() + 8);
-        if (chunk_size > geometry.chunk_capacity ||
+        // Граница проверяется по размеру именно этого кадра: последний кадр
+        // может быть короче полного, и заявленный в нём размер не должен
+        // выходить за пределы plain_buffer.
+        if (chunk_size > frame_plain - kFrameHeaderBytes ||
+            chunk_size > geometry.chunk_capacity ||
             total_plain + chunk_size > info.plain_bytes) {
             return fail("recovery frame " + std::to_string(frame) +
                         " declares an impossible size");

@@ -606,6 +606,10 @@ void print_verify_report(const std::filesystem::path& archive,
                 static_cast<unsigned long long>(report.blocks),
                 human_bytes(report.original_bytes).c_str());
     std::printf("Footer:   %s\n", report.footer_ok ? "OK" : "damaged");
+    if (report.archive_hash_checked) {
+        std::printf("Hash:     %s\n",
+                    report.archive_hash_ok ? "OK (LFSR-128)" : "damaged");
+    }
     if (report.redundancy_container) {
         std::printf("Parity:   %s container, %llu frame(s), %llu repaired (%s)%s\n",
                     lza::redundancy_name(report.redundancy),
@@ -623,6 +627,8 @@ void print_verify_report(const std::filesystem::path& archive,
     if (deep) {
         std::printf("Checked:  %s of %s\n", human_bytes(report.verified_bytes).c_str(),
                     human_bytes(report.original_bytes).c_str());
+    } else if (report.archive_hash_checked) {
+        std::printf("Checked:  headers and archive hash (--quick)\n");
     } else {
         std::printf("Checked:  headers only (--quick)\n");
     }
@@ -756,7 +762,9 @@ int command_test(int argc, char** argv)
         std::fprintf(stderr, "cancelled: test stopped\n");
         return 130;
     }
-    const bool fatal = report.verify.archive_bytes == 0;
+    const bool fatal = !ok && !report.verify.ok &&
+                       report.verify.problems_total == 0 &&
+                       report.verify.problems.empty();
     if (!fatal) {
         std::printf("\n");
     }
@@ -842,8 +850,10 @@ int command_repair(int argc, char** argv)
     std::printf("Archive:  %s\n", lza::path_to_utf8(archive).c_str());
     std::printf("Parity:   %s, %llu frame(s)\n", lza::redundancy_name(report.level),
                 static_cast<unsigned long long>(report.frames));
-    if (report.repaired_frames == 0) {
+    if (!report.rewritten) {
         std::printf("Result:   OK — no damage, the file was not rewritten\n");
+    } else if (report.repaired_frames == 0) {
+        std::printf("Result:   OK — container rebuilt in %.2f s\n", report.seconds);
     } else {
         std::printf("Repaired: %llu frame(s), %s of archive data\n",
                     static_cast<unsigned long long>(report.repaired_frames),
@@ -1480,7 +1490,10 @@ int command_train(int argc, char** argv)
 int command_info()
 {
     std::printf("LZ Archiver core\n");
-    std::printf("  Format version:  %u\n", static_cast<unsigned>(lza::kFormatVersion));
+    std::printf("  Archive version: %u (LFSR-128 hash)\n",
+                static_cast<unsigned>(lza::kArchiveFormatVersion));
+    std::printf("  Buffer version:  %u\n",
+                static_cast<unsigned>(lza::kBufferFormatVersion));
     std::printf("  SIMD backend:    %s\n", lza::simd::backend_name());
     std::printf("  Hardware threads:%u\n", std::thread::hardware_concurrency());
     std::printf("  Levels:          store, fast, balanced, maximum\n");

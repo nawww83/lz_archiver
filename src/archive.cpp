@@ -1,6 +1,7 @@
 #include "archive.h"
 
 #include "entropy.h"
+#include "lfsr128_wrap.h"
 #include "lz.h"
 #include "redundancy.h"
 #include "simd.h"
@@ -44,8 +45,22 @@ constexpr std::size_t kBlockHeaderSize = 24;
 constexpr std::size_t kStreamHeaderSize = 16;
 constexpr std::size_t kFooterSize = 36;
 constexpr char kFooterMagic[4] = {'L', 'Z', 'A', 'E'};
+
+// Полный хвост архива: обычный футер, а начиная с версии с LFSR-хешем —
+// ещё 16 байт хеша сразу после него.
+std::size_t archive_trailer_size(std::uint8_t version)
+{
+    return kFooterSize +
+           (version >= kArchiveHashVersion ? kArchiveHashSize : 0);
+}
 constexpr std::uint32_t kMaxStreams = 64;
 constexpr std::uint32_t kMaxBlockOrig = 128u << 20;
+// Верхняя граница разумного резерва под буфер, размер которого пришёл из
+// заголовков недоверенного архива.  Вектор при необходимости вырастет сам.
+constexpr std::uint64_t kMaxInitialReserve = 64ull << 20;
+// Метка времени из архива не должна переполнять signed-длительности chrono
+// (наносекунды system_clock/file_clock помещаются в int64 примерно до 2262 г.).
+constexpr std::uint64_t kMaxRestorableSeconds = 4'000'000'000ull;
 
 struct Entry {
     std::filesystem::path path;
@@ -131,7 +146,7 @@ std::uint64_t file_time_seconds(const std::filesystem::path& path)
 
 void restore_file_time(const std::filesystem::path& path, std::uint64_t seconds)
 {
-    if (seconds == 0) {
+    if (seconds == 0 || seconds > kMaxRestorableSeconds) {
         return;
     }
     std::error_code ec;
@@ -161,6 +176,9 @@ bool set_file_time_handle(std::FILE* file, std::uint64_t seconds)
     if (seconds == 0 || file == nullptr) {
         return true;
     }
+    if (seconds > kMaxRestorableSeconds) {
+        return true; // некорректную метку времени просто не применяем
+    }
 #if defined(_WIN32)
     const intptr_t raw = ::_get_osfhandle(::_fileno(file));
     if (raw == -1) {
@@ -182,13 +200,16 @@ std::string path_key(const std::filesystem::path& path)
 {
     std::error_code ec;
     const auto canonical = std::filesystem::weakly_canonical(path, ec);
-    std::string text = path_to_utf8(ec ? path : canonical);
+    const std::filesystem::path& resolved = ec ? path : canonical;
 #if defined(_WIN32)
-    for (char& ch : text) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    std::wstring text = resolved.native();
+    if (!text.empty()) {
+        ::CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
     }
+    return path_to_utf8(std::filesystem::path(text));
+#else
+    return path_to_utf8(resolved);
 #endif
-    return text;
 }
 
 bool same_path(const std::filesystem::path& a, const std::filesystem::path& b)
@@ -209,13 +230,19 @@ bool same_path(const std::filesystem::path& a, const std::filesystem::path& b)
 // только имена, пришедшие из архива.
 std::string destination_key(const std::filesystem::path& target)
 {
-    std::string text = path_to_utf8(target.lexically_normal());
 #if defined(_WIN32)
-    for (char& ch : text) {
-        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    // NTFS сравнивает имена без учёта регистра не только для ASCII, поэтому
+    // понижаем регистр всей широкой строки средствами Windows: иначе имена
+    // вроде «Файл» и «файл» считались бы разными и два потока писали бы в
+    // один и тот же файл.
+    std::wstring text = target.lexically_normal().native();
+    if (!text.empty()) {
+        ::CharLowerBuffW(text.data(), static_cast<DWORD>(text.size()));
     }
+    return path_to_utf8(std::filesystem::path(text));
+#else
+    return path_to_utf8(target.lexically_normal());
 #endif
-    return text;
 }
 
 std::string unique_root_name(std::string name, std::unordered_set<std::string>& used)
@@ -296,15 +323,19 @@ bool collect_entries(const std::vector<std::filesystem::path>& inputs,
             std::vector<std::filesystem::path> children;
             std::filesystem::directory_iterator it(
                 path, std::filesystem::directory_options::skip_permission_denied, ec);
+            if (ec) {
+                error = "cannot read directory " + path_to_utf8(path) + ": " +
+                        ec.message();
+                return false;
+            }
             const std::filesystem::directory_iterator end;
-            if (!ec) {
-                while (it != end) {
-                    children.push_back(it->path());
-                    it.increment(ec);
-                    if (ec) {
-                        ec.clear();
-                        break;
-                    }
+            while (it != end) {
+                children.push_back(it->path());
+                it.increment(ec);
+                if (ec) {
+                    error = "cannot read directory " + path_to_utf8(path) + ": " +
+                            ec.message();
+                    return false;
                 }
             }
             std::sort(children.begin(), children.end(),
@@ -342,11 +373,18 @@ bool collect_entries(const std::vector<std::filesystem::path>& inputs,
             return false;
         }
         std::string base = path_to_utf8(input.filename());
-        if (base.empty()) {
-            base = path_to_utf8(input.root_name());
-            if (base.empty()) {
+        if (base.empty() || base == "." || base == "..") {
+            std::error_code canonical_ec;
+            const std::filesystem::path canonical =
+                std::filesystem::weakly_canonical(input, canonical_ec);
+            if (!canonical_ec && !canonical.filename().empty()) {
+                base = path_to_utf8(canonical.filename());
+            } else {
                 base = "root";
             }
+        }
+        if (base == "." || base == "..") {
+            base = "root";
         }
         base = unique_root_name(base, used_roots);
         if (!add(input, base)) {
@@ -456,18 +494,79 @@ bool mark_duplicates(std::vector<Entry>& entries, int threads, std::string& erro
 
     // Сначала группируем по размеру: сравнивать 64-битный отпечаток имеет смысл
     // только в пределах одной длины, да и таблица так остаётся небольшой.
-    std::unordered_map<std::uint64_t, std::unordered_map<std::uint64_t, std::uint32_t>>
+    // Совпадение недокриптографического XXH64 — лишь повод проверить байты:
+    // коллизия не должна молча подменять содержимое файла копией другого.
+    std::unordered_map<std::uint64_t,
+                       std::unordered_map<std::uint64_t, std::vector<std::uint32_t>>>
         seen;
     seen.reserve(work.size());
+    std::vector<std::uint8_t> left_buffer(1u << 20);
+    std::vector<std::uint8_t> right_buffer(1u << 20);
+
+    auto same_contents = [&](std::uint32_t left_index,
+                             std::uint32_t right_index,
+                             bool& same) -> bool {
+        same = false;
+        const Entry& left_entry = entries[left_index];
+        const Entry& right_entry = entries[right_index];
+        if (left_entry.size != right_entry.size) {
+            return true;
+        }
+        std::ifstream left(left_entry.path, std::ios::binary);
+        if (!left) {
+            error = "cannot open input file: " + path_to_utf8(left_entry.path);
+            return false;
+        }
+        std::ifstream right(right_entry.path, std::ios::binary);
+        if (!right) {
+            error = "cannot open input file: " + path_to_utf8(right_entry.path);
+            return false;
+        }
+        std::uint64_t remaining = left_entry.size;
+        while (remaining != 0) {
+            const std::size_t chunk = static_cast<std::size_t>(
+                std::min<std::uint64_t>(left_buffer.size(), remaining));
+            left.read(reinterpret_cast<char*>(left_buffer.data()),
+                      static_cast<std::streamsize>(chunk));
+            if (static_cast<std::size_t>(left.gcount()) != chunk) {
+                error = "input file changed while reading: " +
+                        path_to_utf8(left_entry.path);
+                return false;
+            }
+            right.read(reinterpret_cast<char*>(right_buffer.data()),
+                       static_cast<std::streamsize>(chunk));
+            if (static_cast<std::size_t>(right.gcount()) != chunk) {
+                error = "input file changed while reading: " +
+                        path_to_utf8(right_entry.path);
+                return false;
+            }
+            if (std::memcmp(left_buffer.data(), right_buffer.data(), chunk) != 0) {
+                return true;
+            }
+            remaining -= chunk;
+        }
+        same = true;
+        return true;
+    };
+
     for (std::size_t k = 0; k < work.size(); ++k) {
         const std::size_t index = work[k];
-        auto& by_hash = seen[entries[index].size];
-        const auto found = by_hash.find(hashes[k]);
-        if (found != by_hash.end()) {
-            entries[index].is_dup = true;
-            entries[index].dup_of = found->second;
-        } else {
-            by_hash.emplace(hashes[k], static_cast<std::uint32_t>(index));
+        auto& bucket = seen[entries[index].size][hashes[k]];
+        bool duplicate = false;
+        for (const std::uint32_t candidate : bucket) {
+            bool same = false;
+            if (!same_contents(candidate, static_cast<std::uint32_t>(index), same)) {
+                return false;
+            }
+            if (same) {
+                entries[index].is_dup = true;
+                entries[index].dup_of = candidate;
+                duplicate = true;
+                break;
+            }
+        }
+        if (!duplicate) {
+            bucket.push_back(static_cast<std::uint32_t>(index));
         }
     }
     return true;
@@ -802,6 +901,35 @@ bool read_exact(std::istream& in, void* data, std::size_t size)
     return in.good();
 }
 
+// Проверяет, что до конца файла действительно есть `need` байт, прежде чем
+// вектор потока будет увеличен под заявленный размер.  Иначе крошечный
+// обрезанный архив мог бы заставить выделить сотни мегабайт до того, как
+// read_exact() обнаружит конец файла.
+bool enough_stream_bytes(std::istream& in, std::uint64_t need, std::string& error)
+{
+    const std::streampos pos = in.tellg();
+    if (pos < 0) {
+        error = "cannot determine stream position";
+        return false;
+    }
+    in.seekg(0, std::ios::end);
+    const std::streampos end = in.tellg();
+    const bool ok =
+        end >= pos &&
+        static_cast<std::uint64_t>(end - pos) >= need;
+    in.clear();
+    in.seekg(pos, std::ios::beg);
+    if (!ok) {
+        error = "truncated block payload";
+        return false;
+    }
+    if (!in.good()) {
+        error = "cannot seek in archive";
+        return false;
+    }
+    return true;
+}
+
 bool read_block(std::istream& in, EncodedBlock& block, std::string& error)
 {
     std::uint8_t header[kBlockHeaderSize];
@@ -821,7 +949,8 @@ bool read_block(std::istream& in, EncodedBlock& block, std::string& error)
     block.checksum = read_u64le(p, end, ok);
 
     if (!ok || method > BlockMethod::Lz || stream_count > kMaxStreams ||
-        block.orig_size > kMaxBlockOrig || block.ctx_bits > 8) {
+        block.orig_size > kMaxBlockOrig ||
+        block.payload_size > (256u << 20) || block.ctx_bits > 8) {
         error = "invalid block header";
         return false;
     }
@@ -834,6 +963,10 @@ bool read_block(std::istream& in, EncodedBlock& block, std::string& error)
             error = "invalid stored block";
             return false;
         }
+        if (!enough_stream_bytes(in, block.payload_size, error)) {
+            error = "truncated stored block";
+            return false;
+        }
         block.raw.resize(block.payload_size);
         if (!read_exact(in, block.raw.data(), block.raw.size())) {
             error = "truncated stored block";
@@ -842,7 +975,7 @@ bool read_block(std::istream& in, EncodedBlock& block, std::string& error)
         return true;
     }
 
-    if (stream_count == 0 || block.payload_size > (256u << 20)) {
+    if (stream_count == 0) {
         error = "invalid block stream table";
         return false;
     }
@@ -881,6 +1014,9 @@ bool read_block(std::istream& in, EncodedBlock& block, std::string& error)
         error = "stream table does not match payload size";
         return false;
     }
+    if (!enough_stream_bytes(in, block.payload_size, error)) {
+        return false;
+    }
 
     block.streams.resize(stream_count);
     for (std::size_t k = 0; k < stream_count; ++k) {
@@ -917,21 +1053,38 @@ bool skip_block(std::istream& in, std::string& error, BlockHeaderInfo* info = nu
     const std::uint8_t* end = header + sizeof(header);
     bool ok = true;
     const auto method = static_cast<BlockMethod>(*p++);
-    (void)*p++;
+    const std::uint8_t ctx_bits = *p++;
     const std::uint16_t stream_count = read_u16le(p, end, ok);
     const std::uint32_t orig_size = read_u32le(p, end, ok);
     const std::uint32_t payload_size = read_u32le(p, end, ok);
     (void)read_u32le(p, end, ok);
     (void)read_u64le(p, end, ok);
     if (!ok || method > BlockMethod::Lz || stream_count > kMaxStreams ||
-        orig_size > kMaxBlockOrig || payload_size > (256u << 20)) {
+        orig_size > kMaxBlockOrig || payload_size > (256u << 20) ||
+        ctx_bits > 8) {
         error = "invalid block header while listing";
         return false;
     }
-    if (method == BlockMethod::Store &&
-        (stream_count != 0 || payload_size != orig_size)) {
-        error = "invalid stored block";
-        return false;
+    if (method == BlockMethod::Store) {
+        if (stream_count != 0 || payload_size != orig_size) {
+            error = "invalid stored block";
+            return false;
+        }
+    } else {
+        if (stream_count == 0) {
+            error = "invalid block stream table";
+            return false;
+        }
+        if (method == BlockMethod::EntropyRaw && stream_count != 1) {
+            error = "invalid entropy block stream count";
+            return false;
+        }
+        if (method == BlockMethod::Lz &&
+            stream_count !=
+                static_cast<std::uint32_t>(1 + (1u << ctx_bits) + 4)) {
+            error = "invalid LZ block stream count";
+            return false;
+        }
     }
     const std::uint64_t skip = static_cast<std::uint64_t>(stream_count) * kStreamHeaderSize +
                                payload_size;
@@ -953,6 +1106,53 @@ bool decode_block(const EncodedBlock& block,
                   std::vector<std::uint8_t>& out,
                   std::string& error)
 {
+    if (block.method == BlockMethod::EntropyRaw) {
+        if (block.streams.size() != 1) {
+            error = "entropy block must have one stream";
+            return false;
+        }
+        if (block.streams[0].raw_size != block.orig_size) {
+            error = "entropy block stream size mismatch";
+            return false;
+        }
+    } else if (block.method == BlockMethod::Lz) {
+        if (block.ctx_bits > 8) {
+            error = "invalid LZ context count";
+            return false;
+        }
+        const std::size_t ctx_count = std::size_t{1} << block.ctx_bits;
+        if (block.streams.size() != 1 + ctx_count + 4) {
+            error = "LZ block stream count mismatch";
+            return false;
+        }
+        // Сумма сырых размеров потоков ограничена размером блока.  Иначе
+        // крошечный подделанный LZ-блок с десятками потоков и завышенными
+        // raw_size заставил бы decode_stream() выделить гигабайты до того,
+        // как декодер LZ обнаружит несоответствие.  Худший корректный поток
+        // (литералы + управление + длины + слоты/байты расстояний + индексы
+        // rep-совпадений) занимает меньше 2.1 * orig, поэтому запас 3x.
+        if (block.orig_size == 0) {
+            for (const auto& stream : block.streams) {
+                if (stream.raw_size != 0) {
+                    error = "empty LZ block has non-empty streams";
+                    return false;
+                }
+            }
+        } else {
+            const std::uint64_t raw_budget =
+                static_cast<std::uint64_t>(block.orig_size) * 3 + 4096;
+            std::uint64_t total_raw = 0;
+            for (const auto& stream : block.streams) {
+                if (total_raw > raw_budget ||
+                    stream.raw_size > raw_budget - total_raw) {
+                    error = "LZ block streams are larger than the block";
+                    return false;
+                }
+                total_raw += stream.raw_size;
+            }
+        }
+    }
+
     out.resize(block.orig_size);
 
     if (block.method == BlockMethod::Store) {
@@ -962,10 +1162,6 @@ bool decode_block(const EncodedBlock& block,
         }
         std::copy(block.raw.begin(), block.raw.end(), out.begin());
     } else if (block.method == BlockMethod::EntropyRaw) {
-        if (block.streams.size() != 1) {
-            error = "entropy block must have one stream";
-            return false;
-        }
         if (!decode_stream(block.streams[0], out, error)) {
             return false;
         }
@@ -975,10 +1171,6 @@ bool decode_block(const EncodedBlock& block,
         }
     } else if (block.method == BlockMethod::Lz) {
         const std::size_t ctx_count = std::size_t{1} << block.ctx_bits;
-        if (block.streams.size() != 1 + ctx_count + 4) {
-            error = "LZ block stream count mismatch";
-            return false;
-        }
         std::vector<std::vector<std::uint8_t>> decoded(block.streams.size());
         for (std::size_t k = 0; k < block.streams.size(); ++k) {
             if (!decode_stream(block.streams[k], decoded[k], error)) {
@@ -1017,6 +1209,7 @@ bool decode_block(const EncodedBlock& block,
 // ----------------------------------------------------------- заголовок архива
 
 struct ArchiveHeader {
+    std::uint8_t version = kArchiveFormatVersion;
     Level level = Level::Balanced;
     CodecPolicy policy = CodecPolicy::Auto;
     std::uint32_t block_size = 4u << 20;
@@ -1029,7 +1222,7 @@ std::vector<std::uint8_t> make_archive_header(const ArchiveHeader& header)
     std::vector<std::uint8_t> out;
     out.reserve(kArchiveHeaderSize);
     out.insert(out.end(), std::begin(kArchiveMagic), std::end(kArchiveMagic));
-    append_u8(out, kFormatVersion);
+    append_u8(out, kArchiveFormatVersion);
     append_u8(out, static_cast<std::uint8_t>(header.level));
     append_u8(out, static_cast<std::uint8_t>(header.policy));
     append_u8(out, 0);
@@ -1054,7 +1247,7 @@ bool read_archive_header(std::istream& in, ArchiveHeader& header, std::string& e
         error = "not a LZ Archiver archive";
         return false;
     }
-    if (bytes[8] < kOldestFormatVersion || bytes[8] > kFormatVersion) {
+    if (bytes[8] < kOldestFormatVersion || bytes[8] > kArchiveFormatVersion) {
         error = "unsupported archive version";
         return false;
     }
@@ -1062,8 +1255,7 @@ bool read_archive_header(std::istream& in, ArchiveHeader& header, std::string& e
     const std::uint8_t* end = bytes + sizeof(bytes);
     bool ok = true;
     p += 8;
-    const std::uint8_t version = *p++;
-    (void)version;
+    header.version = *p++;
     header.level = static_cast<Level>(*p++);
     header.policy = static_cast<CodecPolicy>(*p++);
     (void)*p++;
@@ -1086,6 +1278,49 @@ bool read_archive_header(std::istream& in, ArchiveHeader& header, std::string& e
     }
     if (header.file_count > 10'000'000ull) {
         error = "unreasonable file count in archive";
+        return false;
+    }
+    return true;
+}
+
+// Проверяет 128-битный хеш, который в версии 4 и новее лежит последними
+// 16 байтами файла и покрывает всё, что стоит до него.  Для старых версий
+// поля нет, и проверка считается успешной (не применимой).
+bool verify_archive_hash(const std::filesystem::path& archive,
+                         std::uint8_t version,
+                         std::uint64_t file_size,
+                         std::string& error)
+{
+    if (version < kArchiveHashVersion) {
+        return true;
+    }
+    if (file_size < kArchiveHeaderSize + kFooterSize + kArchiveHashSize) {
+        error = "archive hash is missing or truncated";
+        return false;
+    }
+
+    const std::uint64_t hash_offset = file_size - kArchiveHashSize;
+    ArchiveHash stored{};
+    std::ifstream in(archive, std::ios::binary);
+    if (!in) {
+        error = "cannot open archive";
+        return false;
+    }
+    in.seekg(static_cast<std::streamoff>(hash_offset), std::ios::beg);
+    if (!in || !read_exact(in, stored.data(), stored.size())) {
+        error = "cannot read archive hash";
+        return false;
+    }
+
+    ArchiveHash actual{};
+    std::string hash_error;
+    if (!lfsr128_hash_file_prefix(archive, hash_offset, actual, hash_error)) {
+        error = "cannot verify archive hash: " + hash_error;
+        return false;
+    }
+    if (stored != actual) {
+        error = "archive hash mismatch (LFSR-128): archive is corrupted or "
+                "was modified";
         return false;
     }
     return true;
@@ -1218,7 +1453,8 @@ bool read_block_mem(const std::uint8_t*& p,
     (void)read_u32le(q, qe, ok);
     block.checksum = read_u64le(q, qe, ok);
     if (!ok || method > BlockMethod::Lz || stream_count > kMaxStreams ||
-        block.orig_size > kMaxBlockOrig || block.ctx_bits > 8) {
+        block.orig_size > kMaxBlockOrig ||
+        block.payload_size > (256u << 20) || block.ctx_bits > 8) {
         error = "invalid block header";
         return false;
     }
@@ -1577,6 +1813,8 @@ bool compress_paths(const std::vector<std::filesystem::path>& inputs,
     const auto header_bytes = make_archive_header(header);
     if (!write_bytes(out, header_bytes.data(), header_bytes.size())) {
         error = "cannot write archive header";
+        out.close();
+        std::filesystem::remove(temp, ec);
         return false;
     }
 
@@ -2106,12 +2344,40 @@ bool compress_paths(const std::vector<std::filesystem::path>& inputs,
     }
     out.close();
 
-    const auto plain_size = std::filesystem::file_size(temp, ec);
+    std::uint64_t plain_size = std::filesystem::file_size(temp, ec);
     if (ec) {
         error = "cannot determine archive size";
         std::filesystem::remove(temp, ec);
         return false;
     }
+
+    // Хеш версии 4 покрывает заголовок, таблицу членов, блоки и футер, то
+    // есть все байты, записанные к этому моменту.  Он дописывается последним
+    // 16 байтами и попадает внутрь контейнера Рида–Соломона, если тот включён.
+    ArchiveHash archive_hash{};
+    std::string hash_error;
+    if (!lfsr128_hash_file_prefix(temp, plain_size, archive_hash, hash_error)) {
+        error = "cannot compute archive hash: " + hash_error;
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    {
+        std::ofstream hash_out(temp, std::ios::binary | std::ios::app);
+        bool hash_written =
+            static_cast<bool>(hash_out) &&
+            write_bytes(hash_out, archive_hash.data(), archive_hash.size());
+        if (hash_written) {
+            hash_out.flush();
+            hash_written = hash_out.good();
+        }
+        hash_out.close();
+        if (!hash_written) {
+            error = "cannot write archive hash";
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+    plain_size += kArchiveHashSize;
 
     // Необязательная чётность всего файла.  К этому моменту архив уже дописан и
     // сброшен на диск, поэтому обёртка видит только готовый `.lza`; кадры
@@ -2262,9 +2528,11 @@ bool verify_prepared(const PreparedArchive& prepared,
         // чему можно доверять в отчёте.
         return false;
     }
+    result.version = header.version;
     result.level = header.level;
     result.block_size = header.block_size;
     result.original_bytes = header.total_original;
+    const std::uint64_t trailer_size = archive_trailer_size(header.version);
 
     struct BlockRef {
         std::size_t member = 0;
@@ -2276,8 +2544,15 @@ bool verify_prepared(const PreparedArchive& prepared,
     VerifySink sink;
     std::vector<FileHeader> members;
     std::vector<BlockRef> blocks;
-    members.reserve(static_cast<std::size_t>(header.file_count));
-    sink.reset(static_cast<std::size_t>(header.file_count));
+    // Каждая запись члена занимает минимум 32 байта заголовка и имя, поэтому
+    // размер файла ограничивает число реально возможных членов.  Без этого
+    // подделанный заголовок с миллионами членов вызывал бы огромную аллокацию
+    // ещё до чтения первого из них.
+    const std::uint64_t max_members = file_size / (kFileHeaderSize + 1);
+    const std::size_t member_reserve = static_cast<std::size_t>(
+        std::min<std::uint64_t>(header.file_count, max_members));
+    members.reserve(member_reserve);
+    sink.reset(member_reserve);
 
     std::uint64_t declared_blocks = 0;
     std::uint64_t payload_bytes = 0;
@@ -2327,7 +2602,7 @@ bool verify_prepared(const PreparedArchive& prepared,
             }
             const std::streamoff after = in.tellg();
             if (after < 0 ||
-                static_cast<std::uint64_t>(after) + kFooterSize > file_size) {
+                static_cast<std::uint64_t>(after) + trailer_size > file_size) {
                 sink.add(member.name, b, static_cast<std::uint64_t>(offset),
                          "block payload is truncated", member_index);
                 scan_failed = true;
@@ -2366,13 +2641,16 @@ bool verify_prepared(const PreparedArchive& prepared,
                     sink.add(member.name, 0, 0,
                              "solid member has no preceding owner", member_index);
                 } else {
-                    const std::uint64_t slice_end =
-                        static_cast<std::uint64_t>(member.slice_offset) +
-                        member.size;
-                    if (slice_end > solid_owner_bytes) {
+                    const std::uint64_t slice_offset = member.slice_offset;
+                    if (slice_offset > solid_owner_bytes ||
+                        member.size > solid_owner_bytes - slice_offset) {
+                        const std::string slice_end =
+                            slice_offset > solid_owner_bytes
+                                ? std::to_string(slice_offset) + "+" +
+                                      std::to_string(member.size)
+                                : std::to_string(slice_offset + member.size);
                         sink.add(member.name, 0, 0,
-                                 "solid slice ends at " +
-                                     std::to_string(slice_end) +
+                                 "solid slice ends at " + slice_end +
                                      " bytes, the shared block holds " +
                                      std::to_string(solid_owner_bytes),
                                  member_index);
@@ -2437,12 +2715,12 @@ bool verify_prepared(const PreparedArchive& prepared,
             sink.add({}, 0, 0, "cannot determine the end of the block data");
         } else {
             const std::uint64_t end = static_cast<std::uint64_t>(data_end);
-            if (end > file_size || end + kFooterSize > file_size) {
+            if (end > file_size || end + trailer_size > file_size) {
                 sink.add({}, 0, end, "archive is truncated: the footer is missing");
-            } else if (end + kFooterSize < file_size) {
-                sink.add({}, 0, end + kFooterSize,
+            } else if (end + trailer_size < file_size) {
+                sink.add({}, 0, end + trailer_size,
                          "archive has " +
-                             std::to_string(file_size - end - kFooterSize) +
+                             std::to_string(file_size - end - trailer_size) +
                              " trailing bytes");
             }
         }
@@ -2457,9 +2735,9 @@ bool verify_prepared(const PreparedArchive& prepared,
     const std::uint64_t footer_offset =
         have_footer_position
             ? static_cast<std::uint64_t>(data_end)
-            : (file_size >= kFooterSize ? file_size - kFooterSize : 0);
+            : (file_size >= trailer_size ? file_size - trailer_size : 0);
 
-    if (footer_offset + kFooterSize > file_size) {
+    if (footer_offset + trailer_size > file_size) {
         // Об отсутствующем футере уже сообщила проверка цепочки блоков.
         footer_ok = false;
     } else {
@@ -2504,7 +2782,7 @@ bool verify_prepared(const PreparedArchive& prepared,
                 expect(f_payload, payload_bytes, "payload size");
             }
         }
-        if (footer_offset + kFooterSize != file_size) {
+        if (footer_offset + trailer_size != file_size) {
             footer_ok = false;
         }
     }
@@ -2512,6 +2790,7 @@ bool verify_prepared(const PreparedArchive& prepared,
     // Проход 2: декодируем все блоки в несколько потоков.  Каждый поток держит
     // свой дескриптор архива, чтобы чтения не сериализовались на общем потоке.
     std::uint64_t verified_bytes = 0;
+    bool aborted = false;
     const int threads = options.deep ? resolve_threads(options.threads) : 0;
     result.threads = threads;
 
@@ -2533,6 +2812,7 @@ bool verify_prepared(const PreparedArchive& prepared,
         report(options.progress, progress);
 
         auto run_worker = [&] {
+            try {
             std::ifstream archive_in(archive, std::ios::binary);
             if (!archive_in) {
                 sink.add({}, 0, 0, "cannot open archive");
@@ -2591,6 +2871,14 @@ bool verify_prepared(const PreparedArchive& prepared,
                     }
                 }
             }
+            } catch (const std::exception& e) {
+                sink.add({}, 0, 0,
+                         std::string("verification failed: ") + e.what());
+                stop = true;
+            } catch (...) {
+                sink.add({}, 0, 0, "verification failed: unknown error");
+                stop = true;
+            }
         };
 
         std::vector<std::thread> pool;
@@ -2610,17 +2898,30 @@ bool verify_prepared(const PreparedArchive& prepared,
             error = "cancelled";
             return false;
         }
-        if (stop.load()) {
-            result.seconds = seconds_since(start);
-            error = "verification aborted";
-            return false;
-        }
+        aborted = stop.load();
 
-        progress.input_done = verified_bytes;
-        progress.output_done = verified_bytes;
-        progress.block_index = progress.block_count;
-        progress.elapsed_seconds = seconds_since(start);
-        report(options.progress, progress);
+        if (!aborted) {
+            progress.input_done = verified_bytes;
+            progress.output_done = verified_bytes;
+            progress.block_index = progress.block_count;
+            progress.elapsed_seconds = seconds_since(start);
+            report(options.progress, progress);
+        }
+    }
+
+    // Хеш читает весь архив ещё раз, поэтому проверяем его после прохода по
+    // блокам: при повреждении полезной нагрузки первым в отчёте остаётся
+    // конкретный дефект блока, а несовпадение хеша его дополняет.
+    if (header.version >= kArchiveHashVersion) {
+        result.archive_hash_checked = true;
+        std::string hash_error;
+        if (verify_archive_hash(archive, header.version, file_size, hash_error)) {
+            result.archive_hash_ok = true;
+        } else {
+            const std::uint64_t hash_offset =
+                file_size >= kArchiveHashSize ? file_size - kArchiveHashSize : 0;
+            sink.add({}, 0, hash_offset, hash_error);
+        }
     }
 
     result.verified_bytes = verified_bytes;
@@ -2639,15 +2940,21 @@ bool verify_prepared(const PreparedArchive& prepared,
     result.bad_files = sink.bad_file_count;
     result.problems_total = sink.total;
     result.footer_ok = footer_ok;
+    result.archive_hash_ok =
+        result.archive_hash_checked && result.archive_hash_ok;
     result.problems = std::move(sink.problems);
     result.seconds = seconds_since(start);
 
-    result.ok = result.problems_total == 0;
+    result.ok = result.problems_total == 0 && !aborted;
     if (result.ok) {
         error.clear();
         return true;
     }
 
+    if (result.problems_total == 0) {
+        error = "verification aborted";
+        return false;
+    }
     error = "archive integrity check failed: " +
             std::to_string(result.problems_total) + " problem(s)";
     if (!result.problems.empty()) {
@@ -2712,6 +3019,26 @@ bool extract_prepared(const PreparedArchive& prepared,
     stats.files = 0;
     stats.dirs = 0;
 
+    std::error_code size_ec;
+    const std::uint64_t archive_size = std::filesystem::file_size(archive, size_ec);
+    if (options.verify_archive_hash && header.version >= kArchiveHashVersion) {
+        if (size_ec) {
+            error = "cannot determine archive size";
+            return false;
+        }
+        std::string hash_error;
+        if (!verify_archive_hash(archive, header.version, archive_size, hash_error)) {
+            error = hash_error;
+            return false;
+        }
+    }
+    const std::uint64_t max_members =
+        size_ec ? 0 : archive_size / (kFileHeaderSize + 1);
+    const std::size_t member_reserve = static_cast<std::size_t>(
+        std::min<std::uint64_t>(header.file_count, max_members));
+    const std::uint64_t max_blocks =
+        size_ec ? 0 : archive_size / kBlockHeaderSize;
+
     std::error_code ec;
     if (!destination.empty()) {
         std::filesystem::create_directories(destination, ec);
@@ -2763,9 +3090,9 @@ bool extract_prepared(const PreparedArchive& prepared,
         std::uint64_t size = 0;
     };
     std::vector<Produced> produced;
-    members.reserve(static_cast<std::size_t>(header.file_count));
-    jobs.reserve(static_cast<std::size_t>(header.file_count));
-    produced.reserve(static_cast<std::size_t>(header.file_count));
+    members.reserve(member_reserve);
+    jobs.reserve(member_reserve);
+    produced.reserve(member_reserve);
     // Задача-владелец блока, общего для следующих за ней членов.
     std::size_t solid_job = kNoFile;
 
@@ -2773,7 +3100,7 @@ bool extract_prepared(const PreparedArchive& prepared,
     // потока, пишущих (и при ошибке удаляющих) один и тот же файл: гонка
     // проявляется и потерей данных, и «успешной» распаковкой мусора.
     std::unordered_set<std::string> destinations;
-    destinations.reserve(static_cast<std::size_t>(header.file_count));
+    destinations.reserve(member_reserve);
 
     for (std::uint64_t index = 0; index < header.file_count; ++index) {
         if (options.cancel != nullptr &&
@@ -2789,7 +3116,8 @@ bool extract_prepared(const PreparedArchive& prepared,
             error = "absolute member path in archive";
             return false;
         }
-        member.blocks.reserve(member.header.block_count);
+        member.blocks.reserve(static_cast<std::size_t>(
+            std::min<std::uint64_t>(member.header.block_count, max_blocks)));
         for (std::uint32_t b = 0; b < member.header.block_count; ++b) {
             const std::streamoff offset = in.tellg();
             if (offset < 0) {
@@ -3016,6 +3344,7 @@ bool extract_prepared(const PreparedArchive& prepared,
     };
 
     auto run_worker = [&] {
+        try {
         std::ifstream archive_in(archive, std::ios::binary);
         if (!archive_in) {
             fail("cannot open archive");
@@ -3127,13 +3456,20 @@ bool extract_prepared(const PreparedArchive& prepared,
             }
 
             buffer.clear();
-            buffer.reserve(static_cast<std::size_t>(job.bytes));
+            buffer.reserve(static_cast<std::size_t>(
+                std::min<std::uint64_t>(job.bytes, kMaxInitialReserve)));
             for (const std::uint64_t offset : job.blocks) {
                 archive_in.clear();
                 archive_in.seekg(static_cast<std::streamoff>(offset),
                                  std::ios::beg);
                 if (!read_block(archive_in, block, job_error) ||
                     !decode_block(block, data, job_error)) {
+                    break;
+                }
+                if (buffer.size() > job.bytes ||
+                    data.size() > job.bytes - buffer.size()) {
+                    job_error = "decoded block data exceeds the expected "
+                                "shared block size";
                     break;
                 }
                 buffer.insert(buffer.end(), data.begin(), data.end());
@@ -3148,7 +3484,8 @@ bool extract_prepared(const PreparedArchive& prepared,
                 if (!job_error.empty()) {
                     break;
                 }
-                if (slice.offset + slice.size > buffer.size()) {
+                if (slice.offset > buffer.size() ||
+                    slice.size > buffer.size() - slice.offset) {
                     job_error = "solid slice is outside the shared block: " +
                                 members[slice.member].header.name;
                     break;
@@ -3177,6 +3514,11 @@ bool extract_prepared(const PreparedArchive& prepared,
                 break;
             }
         }
+        } catch (const std::exception& e) {
+            fail(std::string("extraction failed: ") + e.what());
+        } catch (...) {
+            fail("extraction failed: unknown error");
+        }
     };
 
     std::vector<std::thread> pool;
@@ -3195,11 +3537,16 @@ bool extract_prepared(const PreparedArchive& prepared,
 
     stats.files = 0;
     stats.dirs = 0;
-    for (const Member& member : members) {
-        if (member.header.is_dir) {
+    // Суммируем реально записанные байты, а не объявленный заголовком итог:
+    // так самопроверка test_archive() сравнивает две независимо полученные
+    // величины, а не одно и то же поле заголовка само с собой.
+    stats.original_bytes = 0;
+    for (std::size_t i = 0; i < members.size(); ++i) {
+        if (members[i].header.is_dir) {
             ++stats.dirs;
         } else {
             ++stats.files;
+            stats.original_bytes += stats.file_stats[i].stored_bytes;
         }
     }
 
@@ -3298,6 +3645,8 @@ bool test_archive(const std::filesystem::path& archive,
     ExtractOptions extract_options;
     extract_options.overwrite = true;
     extract_options.restore_times = false;
+    // Хеш уже проверен verify_prepared() на этом же подготовленном архиве.
+    extract_options.verify_archive_hash = false;
     extract_options.threads = options.threads;
     extract_options.progress = options.progress;
     extract_options.cancel = options.cancel;
@@ -3421,7 +3770,7 @@ bool compress_buffer(std::span<const std::uint8_t> input,
     output.clear();
     output.reserve(64 + input.size());
     output.insert(output.end(), std::begin(kBufferMagic), std::end(kBufferMagic));
-    append_u8(output, kFormatVersion);
+    append_u8(output, kBufferFormatVersion);
     append_u8(output, static_cast<std::uint8_t>(options.level));
     append_u8(output, static_cast<std::uint8_t>(options.policy));
     append_u8(output, 0);
@@ -3464,7 +3813,7 @@ bool decompress_buffer(std::span<const std::uint8_t> input,
     }
     const std::uint8_t* p = input.data();
     const std::uint8_t* end = input.data() + input.size();
-    if (p[8] < kOldestFormatVersion || p[8] > kFormatVersion) {
+    if (p[8] < kOldestFormatVersion || p[8] > kBufferFormatVersion) {
         error = "unsupported buffer version";
         return false;
     }
@@ -3495,13 +3844,20 @@ bool decompress_buffer(std::span<const std::uint8_t> input,
         (static_cast<std::uint32_t>(p[27]) << 24);
 
     if (block_size < (64u << 10) || block_size > (64u << 20) ||
-        original_size > (1ull << 40) || block_count > 10'000'000u) {
+        original_size > (1ull << 40) || block_count > 10'000'000u ||
+        original_size >
+            static_cast<std::uint64_t>(block_count) * block_size) {
         error = "invalid buffer header";
         return false;
     }
 
     p += 40;
-    output.reserve(static_cast<std::size_t>(original_size));
+    // Не резервируем память по одному лишь заявленному размеру: подделанный
+    // заголовок с корректной контрольной суммой мог бы запросить гигабайты
+    // до того, как обнаружится, что блоки не декодируются.  Вектор вырастет
+    // сам, если данные действительно такие большие.
+    output.reserve(static_cast<std::size_t>(
+        std::min<std::uint64_t>(original_size, kMaxInitialReserve)));
     for (std::uint32_t k = 0; k < block_count; ++k) {
         EncodedBlock block;
         if (!read_block_mem(p, end, block, error)) {

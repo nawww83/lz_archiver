@@ -6,6 +6,7 @@
 #include "fileio.h"
 #include "format.h"
 #include "huffman/huffman.hpp"
+#include "lfsr128_wrap.h"
 #include "lz.h"
 #include "redundancy.h"
 #include "simd.h"
@@ -20,6 +21,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -224,6 +226,8 @@ void test_corruption_detection()
     std::string error;
     check(lza::compress_buffer(input, options, compressed, nullptr, error),
           "corruption: compress");
+    check(compressed.size() > 8 && compressed[8] == lza::kBufferFormatVersion,
+          "corruption: buffer format version unchanged");
 
     // Переворачиваем бит в полезной нагрузке ближе к концу: контрольная сумма
     // блока обязана это поймать.
@@ -264,6 +268,103 @@ void write_file(const std::filesystem::path& path, const std::vector<std::uint8_
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(data.data()),
               static_cast<std::streamsize>(data.size()));
+}
+
+// Пересчитывает завершающий LFSR-хеш после ручной правки байтов архива.
+void refresh_archive_hash(std::vector<std::uint8_t>& bytes)
+{
+    if (bytes.size() < lza::kArchiveHashSize) {
+        return;
+    }
+    const std::size_t prefix = bytes.size() - lza::kArchiveHashSize;
+    const lza::ArchiveHash hash = lza::lfsr128_hash(
+        std::span<const std::uint8_t>(bytes.data(), prefix));
+    std::copy(hash.begin(), hash.end(),
+              bytes.begin() + static_cast<std::ptrdiff_t>(prefix));
+}
+
+// Превращает архив текущей версии в архив старой версии: у старых форматов
+// нет завершающего LFSR-хеша, а контрольная сумма заголовка зависит от номера
+// версии.
+std::vector<std::uint8_t> rewrite_archive_version(std::vector<std::uint8_t> bytes,
+                                                  std::uint8_t version)
+{
+    if (bytes.size() < 40) {
+        return bytes;
+    }
+    if (bytes[8] >= lza::kArchiveHashVersion &&
+        version < lza::kArchiveHashVersion &&
+        bytes.size() >= lza::kArchiveHashSize) {
+        bytes.resize(bytes.size() - lza::kArchiveHashSize);
+    }
+    bytes[8] = version;
+    const std::uint32_t checksum =
+        static_cast<std::uint32_t>(lza::xxh64(bytes.data(), 36));
+    bytes[36] = static_cast<std::uint8_t>(checksum);
+    bytes[37] = static_cast<std::uint8_t>(checksum >> 8);
+    bytes[38] = static_cast<std::uint8_t>(checksum >> 16);
+    bytes[39] = static_cast<std::uint8_t>(checksum >> 24);
+    return bytes;
+}
+
+void test_lfsr128_hash()
+{
+    // Эталонный вектор из lfsr128sum: два полных 512-байтных блока, 16-байтный
+    // остаток и байтовый хвост.
+    std::vector<std::uint8_t> golden(1037);
+    for (std::size_t i = 0; i < golden.size(); ++i) {
+        golden[i] = static_cast<std::uint8_t>(i * 97 + 13);
+    }
+    lza::ArchiveHash expected{};
+    const auto put_word = [&](std::size_t offset, std::uint64_t value) {
+        for (std::size_t b = 0; b < 8; ++b) {
+            expected[offset + b] =
+                static_cast<std::uint8_t>(value >> (8u * static_cast<unsigned>(b)));
+        }
+    };
+    put_word(0, 13340140972474023059ull);
+    put_word(8, 674716480868083227ull);
+    check(lza::lfsr128_hash(golden) == expected, "lfsr128: known vector");
+
+    const std::vector<std::uint8_t> empty;
+    check(lza::lfsr128_hash(empty) != expected, "lfsr128: empty differs");
+
+    std::error_code ec;
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "lza_lfsr_tests";
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root, ec);
+
+    const std::vector<std::uint8_t> data = random_bytes((1u << 20) + 12345, 31);
+    const std::filesystem::path path = root / "data.bin";
+    write_file(path, data);
+    std::string error;
+    bool prefix_ok = true;
+    for (const std::size_t length :
+         {std::size_t{0}, std::size_t{1}, std::size_t{511}, std::size_t{512},
+          std::size_t{513}, data.size()}) {
+        lza::ArchiveHash expected_prefix{};
+        lza::ArchiveHash actual_prefix{};
+        if (length == data.size()) {
+            expected_prefix = lza::lfsr128_hash(data);
+        } else if (length == 0) {
+            expected_prefix = lza::lfsr128_hash(empty);
+        } else {
+            expected_prefix = lza::lfsr128_hash(
+                std::span<const std::uint8_t>(data.data(), length));
+        }
+        prefix_ok = prefix_ok &&
+                    lza::lfsr128_hash_file_prefix(path, length, actual_prefix,
+                                                  error) &&
+                    actual_prefix == expected_prefix;
+    }
+    check(prefix_ok, "lfsr128: streaming file prefix matches one-shot: " + error);
+
+    lza::ArchiveHash unused{};
+    check(!lza::lfsr128_hash_file_prefix(path, data.size() + 1, unused, error),
+          "lfsr128: file shorter than requested prefix is rejected");
+
+    std::filesystem::remove_all(root, ec);
 }
 
 void test_archive_roundtrip()
@@ -611,18 +712,13 @@ void test_dedup()
     // Архивы, созданные до дедупликации, должны остаться читаемыми.  Версии 1
     // и 2 различаются только флагами записей, поэтому архив, записанный без
     // solid-упаковки и без дубликатов, — корректная старая нагрузка; достаточно
-    // перештамповать версию в заголовке (и её контрольную сумму) и прочитать.
+    // убрать хеш версии 4, перештамповать версию в заголовке (и её контрольную
+    // сумму) и прочитать.
     const std::vector<std::uint8_t> bytes = read_file(plain_archive);
     check(bytes.size() > 40, "dedup: plain archive has a header");
     for (std::uint8_t version : {std::uint8_t{1}, std::uint8_t{2}}) {
-        std::vector<std::uint8_t> patched = bytes;
-        patched[8] = version;
-        const std::uint32_t checksum =
-            static_cast<std::uint32_t>(lza::xxh64(patched.data(), 36));
-        patched[36] = static_cast<std::uint8_t>(checksum);
-        patched[37] = static_cast<std::uint8_t>(checksum >> 8);
-        patched[38] = static_cast<std::uint8_t>(checksum >> 16);
-        patched[39] = static_cast<std::uint8_t>(checksum >> 24);
+        const std::vector<std::uint8_t> patched =
+            rewrite_archive_version(bytes, version);
         const std::filesystem::path old_archive =
             root / ("old_v" + std::to_string(version) + ".lza");
         write_file(old_archive, patched);
@@ -756,6 +852,193 @@ std::size_t middle_of_first_payload(const std::vector<std::uint8_t>& data)
     return std::string::npos;
 }
 
+void test_archive_hash()
+{
+    std::error_code ec;
+    const std::filesystem::path root =
+        std::filesystem::temp_directory_path() / "lza_archive_hash_tests";
+    std::filesystem::remove_all(root, ec);
+    std::filesystem::create_directories(root / "input" / "sub", ec);
+
+    const std::vector<std::uint8_t> text = text_bytes(300 * 1024);
+    const std::vector<std::uint8_t> random = random_bytes(90 * 1024, 91);
+    write_file(root / "input" / "text.txt", text);
+    write_file(root / "input" / "sub" / "random.bin", random);
+
+    const std::filesystem::path archive = root / "v4.lza";
+    lza::CompressOptions options;
+    options.level = lza::Level::Balanced;
+    options.threads = 2;
+    options.block_size = 64u << 10;
+    lza::ArchiveStats stats;
+    std::string error;
+    check(lza::compress_paths({root / "input"}, archive, options, stats, error),
+          "archive hash: compress: " + error);
+    if (!std::filesystem::exists(archive)) {
+        return;
+    }
+
+    const std::vector<std::uint8_t> bytes = read_file(archive);
+    check(bytes.size() > 40 + 36 + lza::kArchiveHashSize,
+          "archive hash: archive has header, footer and hash");
+    check(bytes[8] == lza::kArchiveFormatVersion,
+          "archive hash: version 4 on disk");
+    check(bytes.size() >= lza::kArchiveHashSize + 36 &&
+              std::memcmp(bytes.data() + bytes.size() - lza::kArchiveHashSize - 36,
+                          "LZAE", 4) == 0,
+          "archive hash: footer sits right before the hash");
+
+    lza::ArchiveHash stored{};
+    std::copy(bytes.end() - static_cast<std::ptrdiff_t>(lza::kArchiveHashSize),
+              bytes.end(), stored.begin());
+    const std::size_t prefix = bytes.size() - lza::kArchiveHashSize;
+    const lza::ArchiveHash expected = lza::lfsr128_hash(
+        std::span<const std::uint8_t>(bytes.data(), prefix));
+    check(stored == expected, "archive hash: suffix covers all preceding bytes");
+
+    std::vector<lza::ArchiveEntryInfo> entries;
+    check(lza::list_archive(archive, entries, error) && entries.size() >= 3,
+          "archive hash: list does not reject v4: " + error);
+
+    lza::VerifyOptions deep;
+    deep.threads = 2;
+    lza::VerifyReport report;
+    check(lza::verify_archive(archive, deep, report, error),
+          "archive hash: deep verify: " + error);
+    check(report.version == lza::kArchiveFormatVersion,
+          "archive hash: report names version");
+    check(report.archive_hash_checked && report.archive_hash_ok,
+          "archive hash: deep verify confirms hash");
+
+    lza::VerifyOptions quick;
+    quick.deep = false;
+    lza::VerifyReport quick_report;
+    check(lza::verify_archive(archive, quick, quick_report, error),
+          "archive hash: quick verify: " + error);
+    check(quick_report.archive_hash_checked && quick_report.archive_hash_ok,
+          "archive hash: quick verify confirms hash");
+
+    const std::filesystem::path out = root / "out";
+    lza::ExtractOptions extract;
+    extract.threads = 2;
+    extract.restore_times = false;
+    lza::ArchiveStats extract_stats;
+    check(lza::extract_archive(archive, out, extract, extract_stats, error),
+          "archive hash: extract: " + error);
+    check(read_file(out / "input" / "text.txt") == text &&
+              read_file(out / "input" / "sub" / "random.bin") == random,
+          "archive hash: extracted files match");
+
+    const auto has_hash_problem = [](const lza::VerifyReport& value) {
+        for (const lza::VerifyProblem& problem : value.problems) {
+            if (problem.message.find("archive hash") != std::string::npos) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Повреждено само поле хеша: футер цел, но архив больше не проходит
+    // проверку целостности; извлечение тоже обязано остановиться.
+    std::vector<std::uint8_t> bad_hash = bytes;
+    bad_hash.back() ^= 0x01;
+    const std::filesystem::path bad_hash_path = root / "bad_hash.lza";
+    write_file(bad_hash_path, bad_hash);
+    lza::VerifyReport bad_hash_report;
+    check(!lza::verify_archive(bad_hash_path, quick, bad_hash_report, error),
+          "archive hash: changed hash detected");
+    check(bad_hash_report.footer_ok, "archive hash: footer itself still valid");
+    check(bad_hash_report.archive_hash_checked && !bad_hash_report.archive_hash_ok,
+          "archive hash: mismatch flag cleared");
+    check(has_hash_problem(bad_hash_report),
+          "archive hash: mismatch is described");
+
+    lza::ArchiveStats bad_hash_stats;
+    std::string hash_extract_error;
+    check(!lza::extract_archive(bad_hash_path, root / "bad_hash_out", extract,
+                                bad_hash_stats, hash_extract_error),
+          "archive hash: extraction rejects changed hash");
+    check(hash_extract_error.find("archive hash") != std::string::npos,
+          "archive hash: extraction error names hash: " + hash_extract_error);
+
+    lza::ExtractOptions unchecked = extract;
+    unchecked.verify_archive_hash = false;
+    lza::ArchiveStats unchecked_stats;
+    check(lza::extract_archive(bad_hash_path, root / "unchecked_out", unchecked,
+                               unchecked_stats, error),
+          "archive hash: extract option skips the check: " + error);
+
+    // Повреждён байт футера: он не входит ни в один блок, поэтому без
+    // LFSR-хеша извлечение бы его не заметило.
+    std::vector<std::uint8_t> bad_footer = bytes;
+    bad_footer[bad_footer.size() - lza::kArchiveHashSize - 1] ^= 0xFF;
+    const std::filesystem::path bad_footer_path = root / "bad_footer_hash.lza";
+    write_file(bad_footer_path, bad_footer);
+    lza::VerifyReport bad_footer_report;
+    check(!lza::verify_archive(bad_footer_path, quick, bad_footer_report, error),
+          "archive hash: footer damage still detected");
+    check(!bad_footer_report.archive_hash_ok &&
+              has_hash_problem(bad_footer_report),
+          "archive hash: footer damage breaks the archive hash");
+    check(!lza::extract_archive(bad_footer_path, root / "bad_footer_out", extract,
+                                bad_hash_stats, hash_extract_error),
+          "archive hash: extraction rejects damaged footer");
+    check(hash_extract_error.find("archive hash") != std::string::npos,
+          "archive hash: footer extraction error names hash");
+
+    // Повреждена полезная нагрузка блока: и блок, и общий хеш это видят.
+    const std::size_t payload_at = middle_of_first_payload(bytes);
+    check(payload_at != std::string::npos, "archive hash: payload located");
+    if (payload_at != std::string::npos) {
+        std::vector<std::uint8_t> bad_payload = bytes;
+        bad_payload[payload_at] ^= 0x5A;
+        const std::filesystem::path bad_payload_path = root / "bad_payload.lza";
+        write_file(bad_payload_path, bad_payload);
+        lza::VerifyReport payload_quick;
+        check(!lza::verify_archive(bad_payload_path, quick, payload_quick, error),
+              "archive hash: quick verify rejects payload damage");
+        check(!payload_quick.archive_hash_ok && has_hash_problem(payload_quick),
+              "archive hash: payload damage reported by hash");
+        lza::VerifyReport payload_deep;
+        check(!lza::verify_archive(bad_payload_path, deep, payload_deep, error),
+              "archive hash: deep verify rejects payload damage");
+        check(payload_deep.bad_blocks >= 1 && !payload_deep.archive_hash_ok,
+              "archive hash: both block and archive hash catch damage");
+        check(!lza::extract_archive(bad_payload_path, root / "bad_payload_out",
+                                    extract, bad_hash_stats, hash_extract_error),
+              "archive hash: extraction rejects payload damage");
+    }
+
+    // Архив версии 3 без LFSR-хеша должен читаться, проверяться и
+    // распаковываться по-старому.
+    const std::vector<std::uint8_t> old_bytes = rewrite_archive_version(bytes, 3);
+    check(old_bytes.size() == bytes.size() - lza::kArchiveHashSize,
+          "archive hash: v3 archive has no hash suffix");
+    const std::filesystem::path old_archive = root / "old_v3.lza";
+    write_file(old_archive, old_bytes);
+    check(lza::list_archive(old_archive, entries, error) && entries.size() >= 3,
+          "archive hash: old v3 lists: " + error);
+    lza::VerifyReport old_report;
+    check(lza::verify_archive(old_archive, deep, old_report, error),
+          "archive hash: old v3 verifies: " + error);
+    check(old_report.ok && old_report.footer_ok &&
+              !old_report.archive_hash_checked && !old_report.archive_hash_ok,
+          "archive hash: old v3 has no hash check");
+    lza::VerifyReport old_quick;
+    check(lza::verify_archive(old_archive, quick, old_quick, error) &&
+              !old_quick.archive_hash_checked,
+          "archive hash: old v3 quick verify");
+    const std::filesystem::path old_out = root / "old_out";
+    lza::ArchiveStats old_stats;
+    check(lza::extract_archive(old_archive, old_out, extract, old_stats, error),
+          "archive hash: old v3 extracts: " + error);
+    check(read_file(old_out / "input" / "text.txt") == text &&
+              read_file(old_out / "input" / "sub" / "random.bin") == random,
+          "archive hash: old v3 contents match");
+
+    std::filesystem::remove_all(root, ec);
+}
+
 void test_verification()
 {
     std::error_code ec;
@@ -813,6 +1096,8 @@ void test_verification()
         check(lza::verify_archive(archive, verify, quick, error),
               label + " quick: " + error);
         check(quick.ok && quick.footer_ok, label + " quick ok");
+        check(quick.archive_hash_checked && quick.archive_hash_ok,
+              label + " quick checks archive hash");
         check(quick.verified_bytes == 0, label + " quick skips payloads");
     }
 
@@ -858,12 +1143,18 @@ void test_verification()
               "verify: damage explained");
     }
     check(deep_report.footer_ok, "verify: footer still readable");
+    check(deep_report.archive_hash_checked && !deep_report.archive_hash_ok,
+          "verify: archive hash mismatch reported");
 
     lza::VerifyOptions quick;
     quick.deep = false;
     lza::VerifyReport quick_report;
-    check(lza::verify_archive(corrupt_path, quick, quick_report, error),
-          "verify: quick mode ignores payload damage");
+    check(!lza::verify_archive(corrupt_path, quick, quick_report, error),
+          "verify: quick mode catches archive hash mismatch");
+    check(quick_report.archive_hash_checked && !quick_report.archive_hash_ok,
+          "verify: quick hash mismatch flag");
+    check(quick_report.bad_blocks == 0 && quick_report.verified_bytes == 0,
+          "verify: quick mode still skips block decoding");
 
     // Полный самотест совмещает глубокую проверку с пробной распаковкой;
     // повреждённый архив должен остановиться до записи чего-либо.
@@ -1369,6 +1660,8 @@ void test_archive_redundancy()
     check(lza::verify_archive(archive, verify_options, verify, error),
           "archive rs: verify damaged archive: " + error);
     check(verify.ok, "archive rs: verify ok after repair");
+    check(verify.archive_hash_checked && verify.archive_hash_ok,
+          "archive rs: LFSR hash verifies inside the recovered archive");
     check(verify.redundancy_container && verify.redundancy == lza::Redundancy::High,
           "archive rs: verify reports the container");
     check(verify.repaired_frames == 1, "archive rs: one frame repaired on read");
@@ -1807,6 +2100,10 @@ void test_duplicate_destination()
     check(std::search(it + 1, bytes.end(), from.begin(), from.end()) == bytes.end(),
           "dup dest: the second member name occurs exactly once");
     std::copy(to.begin(), to.end(), it);
+    // Имя члена меняется на той же длине, поэтому структура и блоки остаются
+    // прежними; пересчитываем только LFSR-хеш, чтобы проверка архива дошла до
+    // проверки дублирующегося пути при извлечении.
+    refresh_archive_hash(bytes);
     write_file(archive, bytes);
 
     lza::ExtractOptions extract_options;
@@ -1989,6 +2286,7 @@ int main()
 {
     const auto start = std::chrono::steady_clock::now();
     test_checksum();
+    test_lfsr128_hash();
     test_simd();
     test_lz_roundtrip();
     test_member_names();
@@ -2000,6 +2298,7 @@ int main()
     test_solid_blocks();
     test_dedup();
     test_cancellation();
+    test_archive_hash();
     test_verification();
     test_fileio_erasure();
     test_redundancy_container();
