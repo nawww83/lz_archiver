@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- Знак приложения: тот же бейдж «LZ», что в шапке окна (qml/Main.qml),
+       но крупнее и с запасом по краям для панели задач.  Буквы нарисованы
+       полигонами, а не текстом: так иконка не зависит от системных шрифтов
+       и остаётся чёткой в 16 px. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1c4a41"/>
+      <stop offset="1" stop-color="#0a1b17"/>
+    </linearGradient>
+    <linearGradient id="fg" x1="0" y1="72" x2="0" y2="184" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8ff5e2"/>
+      <stop offset="1" stop-color="#2dd4bf"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="7" y="7" width="242" height="242" rx="58" fill="url(#bg)"
+        stroke="#2dd4bf" stroke-width="10"/>
+
+  <!-- L -->
+  <path fill="url(#fg)" d="M52 72h24v88h48v24H52z"/>
+  <!-- Z: верхняя перекладина, нижняя перекладина и диагональ -->
+  <path fill="url(#fg)"
+        d="M140 72h64v24h-64z M140 160h64v24h-64z M180 96h24l-40 64h-24z"/>
+</svg>
